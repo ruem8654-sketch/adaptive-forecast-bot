@@ -707,6 +707,12 @@ if __name__ == "__main__":
     # Models are pinned explicitly. The forecasting-tools defaults point at
     # gpt-4o-era models that OpenRouter no longer serves (404), which made every
     # question fail. ":online" turns on OpenRouter's web search for research.
+    #
+    # Budget mode: everything runs on Haiku 5.5 while there are no free LLM
+    # credits. Sonnet 5.5 everywhere cost about $0.69 per question in testing.
+    # To switch back, set FORECAST_MODEL and RESEARCH_MODEL to the Sonnet ids.
+    FORECAST_MODEL = "openrouter/anthropic/claude-haiku-5.5"
+    RESEARCH_MODEL = "openrouter/anthropic/claude-haiku-5.5:online"
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
         predictions_per_research_report=3,
@@ -717,7 +723,7 @@ if __name__ == "__main__":
         extra_metadata_in_explanation=True,
         llms={
             "default": GeneralLlm(
-                model="openrouter/anthropic/claude-sonnet-5.5",
+                model=FORECAST_MODEL,
                 temperature=0.3,
                 timeout=120,
                 allowed_tries=2,
@@ -729,7 +735,7 @@ if __name__ == "__main__":
                 allowed_tries=2,
             ),
             "researcher": GeneralLlm(
-                model="openrouter/anthropic/claude-sonnet-5.5:online",
+                model=RESEARCH_MODEL,
                 temperature=0.1,
                 timeout=180,
                 allowed_tries=2,
