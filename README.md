@@ -4,7 +4,7 @@ A Metaculus FutureEval forecasting bot built on the official template (`Adaptive
 
 1. **Adaptive compute.** Every question gets a cheap first pass: web research and three forecasts on a fast model. Only when those forecasts disagree strongly (binary: 15+ points or 1.0 in log-odds; multiple choice: one option differs by 15+ points; numeric/date: medians differ by half of the 20–80 percentile width) does the bot run a second, targeted research pass (recent news, base rates, counter-evidence) and add two forecasts from a stronger model, which count double in the median. `MAX_ESCALATIONS_PER_RUN` caps the extra spend.
 2. **Local-language research.** Questions centred on one or two countries ask the researcher to also read sources in those countries' languages (e.g. Korean, Japanese, Ukrainian).
-3. **No probability on the past for pending events.** For "When will X happen?" date questions, a forecast that puts probability on dates before today is conditioned on the event happening after today.
+3. **(Almost) no probability on the past for pending events.** For "When will X happen?" date questions, the template's CDF spreads the mass below the 10th percentile back to the question's lower bound, which for an older question put 9–23% of the probability on dates that had already passed in our tests. The bot pins the CDF at today to 0.5% and, if a forecast still names past dates, conditions it on the event happening after today.
 
 Configuration (all optional repository variables under Settings → Secrets and variables → Actions → Variables): `FORECAST_MODEL`, `RESEARCH_MODEL`, `STRONG_MODEL`, `MAX_ESCALATIONS_PER_RUN` (0 turns escalation off). Offline tests: `uv run --with pytest pytest -q`.
 

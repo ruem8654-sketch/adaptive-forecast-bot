@@ -194,6 +194,33 @@ def condition_on_after(
     return _make_strictly_increasing(conditioned, now, min_gap)
 
 
+PENDING_EVENT_ANCHOR_PERCENTILE = 0.005
+
+
+def add_pending_event_anchor(
+    points: list[Point],
+    now: float,
+    anchor_percentile: float = PENDING_EVENT_ANCHOR_PERCENTILE,
+    min_gap: float = 3600.0,
+) -> list[Point]:
+    """
+    Pin the cumulative probability at `now` to a tiny value.
+
+    The forecasting-tools CDF spreads the mass below the first declared
+    percentile (usually 10%) linearly from the question's lower bound. For a
+    pending event whose lower bound is in the past, that puts roughly 10-20%
+    of the probability on dates that have already passed. Adding a declared
+    point (anchor_percentile, now) keeps that mass to about anchor_percentile.
+    """
+    pts = _sorted_points(points)
+    if not pts or pts[0][0] <= anchor_percentile:
+        return pts
+    if pts[0][1] <= now + min_gap:
+        # The first percentile is already at (or before) now; nothing to pin.
+        return pts
+    return [(anchor_percentile, now)] + pts
+
+
 def _make_strictly_increasing(
     points: list[Point], floor: float, min_gap: float
 ) -> list[Point]:

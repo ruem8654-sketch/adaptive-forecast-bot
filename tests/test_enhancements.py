@@ -247,3 +247,35 @@ def test_escalation_cap(monkeypatch):
         return len(r1.predictions), len(r2.predictions)
 
     assert asyncio.run(run()) == (5, 3)
+
+
+def test_anchor_keeps_mass_off_past_dates():
+    from forecasting_tools.data_models.numeric_report import NumericReport
+
+    from enhancements import add_pending_event_anchor
+
+    now = datetime.now(timezone.utc)
+    question = DateQuestion(
+        question_text="When will X happen?",
+        lower_bound=now - timedelta(days=4 * 365),
+        upper_bound=now + timedelta(days=200),
+        open_lower_bound=False,
+        open_upper_bound=False,
+    )
+    days = [80, 120, 180, 200, 200, 200]  # all after today, several at the upper bound
+    points = [
+        (p, (now + timedelta(days=d)).timestamp()) for p, d in zip(PCTS, days)
+    ]
+
+    def mass_before_now(pts):
+        dist = NumericDistribution.from_question(
+            [Percentile(percentile=p, value=v) for p, v in pts], question
+        )
+        aggregate = asyncio.run(NumericReport.aggregate_predictions([dist], question))
+        return max(
+            [c.percentile for c in aggregate.get_cdf() if c.value <= now.timestamp()]
+            or [0.0]
+        )
+
+    assert mass_before_now(points) > 0.08  # the template behaviour
+    assert mass_before_now(add_pending_event_anchor(points, now.timestamp())) < 0.05

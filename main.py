@@ -45,6 +45,7 @@ from forecasting_tools import (
 from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
 
 from enhancements import (
+    add_pending_event_anchor,
     condition_on_after,
     is_pending_future_event_question,
     local_language_instruction,
@@ -712,9 +713,11 @@ class AdaptiveForecastBot(FallTemplateBot2026):
        final aggregate. `max_escalations_per_run` caps the extra spend.
     2. Local-language research. Questions centred on one or two countries ask
        the researcher to also read sources in those countries' languages.
-    3. Date questions about pending events ("When will X happen?") never keep
-       probability on dates before today: the forecast is conditioned on the
-       event happening after today.
+    3. Date questions about pending events ("When will X happen?") keep almost
+       no probability on dates before today. Forecasts that put percentiles
+       before today are conditioned on the event happening after today, and
+       a declared point at today stops the template's CDF from spreading the
+       first 10% of the mass back to the question's (past) lower bound.
     """
 
     def __init__(
@@ -921,18 +924,25 @@ class AdaptiveForecastBot(FallTemplateBot2026):
             (p.percentile, p.value)
             for p in result.prediction_value.declared_percentiles
         ]
-        adjusted = condition_on_after(points, now.timestamp())
-        if adjusted is None:
+        conditioned = condition_on_after(points, now.timestamp())
+        anchored = add_pending_event_anchor(conditioned or points, now.timestamp())
+        if conditioned is None and anchored == sorted(points):
             return result
         new_distribution = NumericDistribution.from_question(
-            [Percentile(percentile=p, value=v) for p, v in adjusted], question
+            [Percentile(percentile=p, value=v) for p, v in anchored], question
         )
         logger.info(
-            f"Conditioned date forecast for {question.page_url} on the event happening after today"
+            f"Adjusted date forecast for {question.page_url} so almost no probability sits before today"
         )
         note = (
-            "\n\n[Post-processing: this forecast put probability on dates before today for an event "
-            "that has not happened yet, so it was conditioned on the event happening after today.]"
+            "\n\n[Post-processing: the event has not happened yet, so the distribution was adjusted "
+            "to put almost no probability on dates before today"
+            + (
+                ", after conditioning a forecast that had put some probability there"
+                if conditioned is not None
+                else ""
+            )
+            + ".]"
         )
         return ReasonedPrediction(
             prediction_value=new_distribution, reasoning=result.reasoning + note
