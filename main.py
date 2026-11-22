@@ -1,6 +1,8 @@
 import argparse
 import asyncio
+import contextvars
 import logging
+import os
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -39,6 +41,14 @@ from forecasting_tools import (
     SmartSearcher,
     clean_indents,
     structure_output,
+)
+from forecasting_tools.data_models.forecast_report import ResearchWithPredictions
+
+from enhancements import (
+    condition_on_after,
+    is_pending_future_event_question,
+    local_language_instruction,
+    needs_escalation,
 )
 
 dotenv.load_dotenv()
@@ -683,6 +693,252 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+# When set, forecast prompts use this model instead of the "default" llm.
+# A ContextVar is used so the override only applies inside the escalation
+# coroutines and never leaks into other questions running concurrently.
+_FORECASTER_OVERRIDE: contextvars.ContextVar[GeneralLlm | None] = (
+    contextvars.ContextVar("forecaster_override", default=None)
+)
+
+
+class AdaptiveForecastBot(FallTemplateBot2026):
+    """
+    The template bot plus three additions:
+
+    1. Adaptive compute. Every question gets a cheap first pass (research and a
+       few forecasts on the "default" model). Only when those forecasts
+       disagree strongly does the bot run a second, more targeted research
+       pass and add forecasts from `strong_llm`, which count double in the
+       final aggregate. `max_escalations_per_run` caps the extra spend.
+    2. Local-language research. Questions centred on one or two countries ask
+       the researcher to also read sources in those countries' languages.
+    3. Date questions about pending events ("When will X happen?") never keep
+       probability on dates before today: the forecast is conditioned on the
+       event happening after today.
+    """
+
+    def __init__(
+        self,
+        *args,
+        strong_llm: GeneralLlm | None = None,
+        max_escalations_per_run: int = 5,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.strong_llm = strong_llm
+        self.max_escalations_per_run = max_escalations_per_run
+        self._escalations_used = 0
+        self._escalation_lock = asyncio.Lock()
+        # id(question) -> strong predictions to count a second time when aggregating
+        self._extra_aggregation_inputs: dict[int, list] = {}
+
+    ################################ MODEL OVERRIDE ################################
+
+    def get_llm(self, purpose="default", guarantee_type=None):  # type: ignore[override]
+        override = _FORECASTER_OVERRIDE.get()
+        if purpose == "default" and override is not None:
+            if guarantee_type == "string_name":
+                return override.model
+            return override
+        return super().get_llm(purpose, guarantee_type)
+
+    ################################ RESEARCH ################################
+
+    @staticmethod
+    def _get_research_prompt(
+        question: MetaculusQuestion, researcher: str | GeneralLlm
+    ) -> str:
+        prompt = FallTemplateBot2026._get_research_prompt(question, researcher)
+        if GeneralLlm.to_model_name(researcher).startswith("asknews"):
+            return prompt
+        hint = local_language_instruction(
+            f"{question.question_text}\n{question.resolution_criteria or ''}"
+        )
+        return prompt + hint
+
+    async def _run_second_research(self, question: MetaculusQuestion) -> str:
+        researcher = self.get_llm("researcher")
+        if not isinstance(researcher, GeneralLlm):
+            return ""
+        prompt = clean_indents(
+            f"""
+            You are an assistant to a superforecaster.
+            Several forecasters disagreed strongly about the question below, so a second, deeper look is needed.
+            Do not repeat a general overview. Focus on:
+            1. The most recent developments, with dates.
+            2. Base rates: how often comparable events have happened historically, with numbers.
+            3. Evidence that argues against the most obvious answer.
+            4. Scheduled events or deadlines before the question resolves.
+            You do not produce forecasts yourself.
+
+            Question:
+            {question.question_text}
+
+            This question's outcome will be determined by the specific criteria below:
+            {question.resolution_criteria}
+
+            {question.fine_print}
+
+            Today is {datetime.now().strftime("%Y-%m-%d")}.
+            """
+        )
+        prompt += local_language_instruction(
+            f"{question.question_text}\n{question.resolution_criteria or ''}"
+        )
+        async with self._concurrency_limiter:
+            return await researcher.invoke(prompt)
+
+    ################################ ADAPTIVE COMPUTE ################################
+
+    @staticmethod
+    def _disagreement_inputs(
+        question: MetaculusQuestion, values: list
+    ) -> tuple[str, list] | None:
+        if isinstance(question, BinaryQuestion):
+            return "binary", [float(v) for v in values]
+        if isinstance(question, MultipleChoiceQuestion):
+            return "multiple_choice", [
+                {o.option_name: o.probability for o in v.predicted_options}
+                for v in values
+            ]
+        if isinstance(question, (NumericQuestion, DateQuestion)):
+            return "distribution", [
+                [(p.percentile, p.value) for p in v.declared_percentiles]
+                for v in values
+            ]
+        return None  # conditional questions are not escalated
+
+    async def _research_and_make_predictions(
+        self, question: MetaculusQuestion
+    ) -> ResearchWithPredictions[PredictionTypes]:
+        first_pass = await super()._research_and_make_predictions(question)
+        if self.strong_llm is None:
+            return first_pass
+
+        inputs = self._disagreement_inputs(
+            question, [p.prediction_value for p in first_pass.predictions]
+        )
+        if inputs is None:
+            return first_pass
+        escalate, score = needs_escalation(*inputs)
+        if not escalate:
+            logger.info(
+                f"No escalation for {question.page_url} (disagreement {score:.2f})"
+            )
+            return first_pass
+
+        async with self._escalation_lock:
+            if self._escalations_used >= self.max_escalations_per_run:
+                logger.info(
+                    f"Escalation budget used up; keeping first pass for {question.page_url}"
+                )
+                return first_pass
+            self._escalations_used += 1
+        logger.info(
+            f"Escalating {question.page_url} to {self.strong_llm.model} (disagreement {score:.2f})"
+        )
+
+        try:
+            second_research = await self._run_second_research(question)
+            combined_research = (
+                f"{first_pass.research_report}\n\n"
+                f"## Second research pass (forecasters disagreed)\n{second_research}"
+            )
+            token = _FORECASTER_OVERRIDE.set(self.strong_llm)
+            try:
+                results = await asyncio.gather(
+                    *[
+                        self._make_prediction(question, combined_research)
+                        for _ in range(2)
+                    ],
+                    return_exceptions=True,
+                )
+            finally:
+                _FORECASTER_OVERRIDE.reset(token)
+        except Exception as error:
+            logger.warning(
+                f"Escalation failed for {question.page_url}; keeping first pass. Error: {error}"
+            )
+            return first_pass
+
+        strong_predictions = [r for r in results if isinstance(r, ReasonedPrediction)]
+        errors = [
+            f"{type(r).__name__}: {r}" for r in results if isinstance(r, BaseException)
+        ]
+        if not strong_predictions:
+            logger.warning(
+                f"All escalated forecasts failed for {question.page_url}: {errors}"
+            )
+            return first_pass
+
+        self._extra_aggregation_inputs[id(question)] = [
+            p.prediction_value for p in strong_predictions
+        ]
+        labelled = [
+            ReasonedPrediction(
+                prediction_value=p.prediction_value,
+                reasoning=f"[Escalated forecast by {self.strong_llm.model}]\n\n{p.reasoning}",
+            )
+            for p in strong_predictions
+        ]
+        return ResearchWithPredictions(
+            research_report=combined_research,
+            summary_report=first_pass.summary_report,
+            errors=first_pass.errors + errors,
+            predictions=first_pass.predictions + labelled,
+        )
+
+    async def _aggregate_predictions(
+        self, predictions: list[PredictionTypes], question: MetaculusQuestion
+    ) -> PredictionTypes:
+        extra = self._extra_aggregation_inputs.pop(id(question), [])
+        return await super()._aggregate_predictions(list(predictions) + extra, question)
+
+    ################################ DATE QUESTIONS ################################
+
+    async def _date_prompt_to_forecast(
+        self, question: DateQuestion, prompt: str
+    ) -> ReasonedPrediction[NumericDistribution]:
+        now = datetime.now(timezone.utc)
+        pending = is_pending_future_event_question(question.question_text)
+        if pending:
+            reminder = (
+                f"Important: today is {now:%Y-%m-%d}. The event in this question has not happened yet, "
+                f"so it can only happen after today. Every percentile you give must be a date after {now:%Y-%m-%d}.\n\n"
+            )
+            if "Formatting Instructions:" in prompt:
+                prompt = prompt.replace(
+                    "Formatting Instructions:", reminder + "Formatting Instructions:", 1
+                )
+            else:
+                prompt = reminder + prompt
+
+        result = await super()._date_prompt_to_forecast(question, prompt)
+        if not pending:
+            return result
+
+        points = [
+            (p.percentile, p.value)
+            for p in result.prediction_value.declared_percentiles
+        ]
+        adjusted = condition_on_after(points, now.timestamp())
+        if adjusted is None:
+            return result
+        new_distribution = NumericDistribution.from_question(
+            [Percentile(percentile=p, value=v) for p, v in adjusted], question
+        )
+        logger.info(
+            f"Conditioned date forecast for {question.page_url} on the event happening after today"
+        )
+        note = (
+            "\n\n[Post-processing: this forecast put probability on dates before today for an event "
+            "that has not happened yet, so it was conditioned on the event happening after today.]"
+        )
+        return ReasonedPrediction(
+            prediction_value=new_distribution, reasoning=result.reasoning + note
+        )
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
@@ -708,12 +964,31 @@ if __name__ == "__main__":
     # gpt-4o-era models that OpenRouter no longer serves (404), which made every
     # question fail. ":online" turns on OpenRouter's web search for research.
     #
-    # Budget mode: everything runs on Haiku 5.5 while there are no free LLM
-    # credits. Sonnet 5.5 everywhere cost about $0.69 per question in testing.
-    # To switch back, set FORECAST_MODEL and RESEARCH_MODEL to the Sonnet ids.
-    FORECAST_MODEL = "openrouter/anthropic/claude-haiku-5.5"
-    RESEARCH_MODEL = "openrouter/anthropic/claude-haiku-5.5:online"
-    template_bot = FallTemplateBot2026(
+    # Budget mode: the first pass runs on Haiku 5.5 while there are no free LLM
+    # credits (Sonnet 5.5 everywhere cost about $0.69 per question in testing,
+    # Haiku about $0.06). Sonnet 5.5 is only called when the Haiku forecasts
+    # disagree, at most MAX_ESCALATIONS_PER_RUN times per run (set it to 0 to
+    # turn escalation off). Each model can be overridden with an env var.
+    FORECAST_MODEL = (
+        os.getenv("FORECAST_MODEL") or "openrouter/anthropic/claude-haiku-5.5"
+    )
+    RESEARCH_MODEL = (
+        os.getenv("RESEARCH_MODEL") or "openrouter/anthropic/claude-haiku-5.5:online"
+    )
+    STRONG_MODEL = os.getenv("STRONG_MODEL") or "openrouter/anthropic/claude-sonnet-5.5"
+    MAX_ESCALATIONS_PER_RUN = int(os.getenv("MAX_ESCALATIONS_PER_RUN") or "5")
+    template_bot = AdaptiveForecastBot(
+        strong_llm=(
+            GeneralLlm(
+                model=STRONG_MODEL,
+                temperature=0.3,
+                timeout=180,
+                allowed_tries=2,
+            )
+            if MAX_ESCALATIONS_PER_RUN > 0
+            else None
+        ),
+        max_escalations_per_run=MAX_ESCALATIONS_PER_RUN,
         research_reports_per_question=1,
         predictions_per_research_report=3,
         use_research_summary_to_forecast=False,

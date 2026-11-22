@@ -1,3 +1,15 @@
+# Adaptive Forecast Bot
+
+A Metaculus FutureEval forecasting bot built on the official template (`AdaptiveForecastBot` in `main.py`, helpers in `enhancements.py`). It adds three things to the template:
+
+1. **Adaptive compute.** Every question gets a cheap first pass: web research and three forecasts on a fast model. Only when those forecasts disagree strongly (binary: 15+ points or 1.0 in log-odds; multiple choice: one option differs by 15+ points; numeric/date: medians differ by half of the 20–80 percentile width) does the bot run a second, targeted research pass (recent news, base rates, counter-evidence) and add two forecasts from a stronger model, which count double in the median. `MAX_ESCALATIONS_PER_RUN` caps the extra spend.
+2. **Local-language research.** Questions centred on one or two countries ask the researcher to also read sources in those countries' languages (e.g. Korean, Japanese, Ukrainian).
+3. **No probability on the past for pending events.** For "When will X happen?" date questions, a forecast that puts probability on dates before today is conditioned on the event happening after today.
+
+Configuration (all optional environment variables / repository secrets): `FORECAST_MODEL`, `RESEARCH_MODEL`, `STRONG_MODEL`, `MAX_ESCALATIONS_PER_RUN` (0 turns escalation off). Offline tests: `uv run --with pytest pytest -q`.
+
+The rest of this README is the original template documentation.
+
 # Simple Metaculus forecasting bot
 This repository contains a simple bot meant to get you started with creating your own bot for the AI Forecasting Tournament. Go to https://www.metaculus.com/futureeval/participate/ for more info and tournament rules (and then go to the  "Getting Started" section of our [resources](https://www.metaculus.com/notebooks/38928/ai-benchmark-resources/#want-to-join-the-ai-forecasting-benchmark) page).
 
