@@ -6,7 +6,7 @@ A Metaculus FutureEval forecasting bot built on the official template (`Adaptive
 2. **Local-language research.** Questions centred on one or two countries ask the researcher to also read sources in those countries' languages (e.g. Korean, Japanese, Ukrainian).
 3. **No probability on the past for pending events.** For "When will X happen?" date questions, a forecast that puts probability on dates before today is conditioned on the event happening after today.
 
-Configuration (all optional environment variables / repository secrets): `FORECAST_MODEL`, `RESEARCH_MODEL`, `STRONG_MODEL`, `MAX_ESCALATIONS_PER_RUN` (0 turns escalation off). Offline tests: `uv run --with pytest pytest -q`.
+Configuration (all optional repository variables under Settings → Secrets and variables → Actions → Variables): `FORECAST_MODEL`, `RESEARCH_MODEL`, `STRONG_MODEL`, `MAX_ESCALATIONS_PER_RUN` (0 turns escalation off). Offline tests: `uv run --with pytest pytest -q`.
 
 The rest of this README is the original template documentation.
 
