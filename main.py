@@ -1,8 +1,10 @@
 import argparse
 import asyncio
 import contextvars
+import copy
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -54,6 +56,63 @@ from enhancements import (
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
+
+
+class CreditAwareLlm(GeneralLlm):
+    """Cap OpenRouter output requests and handle its explicit credit-limit hint.
+
+    A retry is only attempted after a rejected 402 request with a numeric
+    affordability hint; never turn a failed forecast into a guessed prediction.
+    """
+
+    def __init__(self, *, model: str, max_tokens: int, min_tokens: int, **kwargs):
+        if not 0 < min_tokens <= max_tokens:
+            raise ValueError("Require 0 < min_tokens <= max_tokens")
+        super().__init__(model=model, max_tokens=max_tokens, **kwargs)
+        self.min_tokens = min_tokens
+
+    async def _call_litellm(self, prompt):
+        try:
+            return await super()._call_litellm(prompt)
+        except Exception as error:
+            if getattr(error, "status_code", None) != 402:
+                raise
+            match = re.search(
+                r"can only afford\s+([0-9,]+)", str(error), re.IGNORECASE
+            )
+            if not match:
+                raise
+            affordable = int(match.group(1).replace(",", ""))
+            requested = self.litellm_kwargs["max_tokens"]
+            # Leave 10% headroom for a balance which may change during parallel
+            # forecasts. Never retry at a budget too small for a useful answer.
+            retry_tokens = min(requested - 1, affordable * 9 // 10)
+            if retry_tokens < self.min_tokens or affordable >= requested:
+                raise
+            logger.warning(
+                "OpenRouter credit limit for %s; retrying with %d output tokens",
+                self.model,
+                retry_tokens,
+            )
+            # Don't mutate the shared model's kwargs: forecast coroutines can
+            # call the same instance concurrently.
+            retry_llm = copy.copy(self)
+            retry_llm.litellm_kwargs = {
+                **self.litellm_kwargs,
+                "max_tokens": retry_tokens,
+            }
+            return await super(CreditAwareLlm, retry_llm)._call_litellm(prompt)
+
+
+def runtime_llm(
+    *, model: str, max_tokens: int, min_tokens: int, **kwargs
+) -> GeneralLlm:
+    """Apply output caps only to OpenRouter, preserving custom other providers."""
+    if model.startswith("openrouter/"):
+        return CreditAwareLlm(
+            model=model, max_tokens=max_tokens, min_tokens=min_tokens, **kwargs
+        )
+    return GeneralLlm(model=model, **kwargs)
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -989,8 +1048,10 @@ if __name__ == "__main__":
     MAX_ESCALATIONS_PER_RUN = int(os.getenv("MAX_ESCALATIONS_PER_RUN") or "5")
     template_bot = AdaptiveForecastBot(
         strong_llm=(
-            GeneralLlm(
+            runtime_llm(
                 model=STRONG_MODEL,
+                max_tokens=4096,
+                min_tokens=1024,
                 temperature=0.3,
                 timeout=180,
                 allowed_tries=2,
@@ -1007,26 +1068,34 @@ if __name__ == "__main__":
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
         llms={
-            "default": GeneralLlm(
+            "default": runtime_llm(
                 model=FORECAST_MODEL,
+                max_tokens=3072,
+                min_tokens=768,
                 temperature=0.3,
                 timeout=120,
                 allowed_tries=2,
             ),
-            "summarizer": GeneralLlm(
+            "summarizer": runtime_llm(
                 model="openrouter/anthropic/claude-haiku-5.5",
+                max_tokens=2048,
+                min_tokens=512,
                 temperature=0.3,
                 timeout=60,
                 allowed_tries=2,
             ),
-            "researcher": GeneralLlm(
+            "researcher": runtime_llm(
                 model=RESEARCH_MODEL,
+                max_tokens=4096,
+                min_tokens=1024,
                 temperature=0.1,
                 timeout=180,
                 allowed_tries=2,
             ),
-            "parser": GeneralLlm(
+            "parser": runtime_llm(
                 model="openrouter/anthropic/claude-haiku-5.5",
+                max_tokens=2048,
+                min_tokens=256,
                 temperature=0.0,
                 timeout=60,
                 allowed_tries=2,
