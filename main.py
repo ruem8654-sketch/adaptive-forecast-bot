@@ -52,6 +52,8 @@ from enhancements import (
     is_pending_future_event_question,
     local_language_instruction,
     needs_escalation,
+    option_label_key,
+    restore_option_names,
 )
 
 dotenv.load_dotenv()
@@ -383,6 +385,9 @@ class FallTemplateBot2026(ForecastBot):
             {question.options}
 
             The text you are parsing may prepend these options with some variation of "Option" which you should remove if not part of the option names I just gave you.
+            It may also label the options by position instead of by name (e.g. "Option_A", "Option A" or just "A"). In that case the labels mean, in order:
+            {option_label_key(question.options)}
+            Always return the option names themselves, never the labels.
             Additionally, you may sometimes need to parse a 0% probability. Please do not skip options with 0% but rather make it an entry in your final list with 0% probability.
             {self._create_resolved_question_parsing_message()}
             """
@@ -396,6 +401,14 @@ class FallTemplateBot2026(ForecastBot):
             num_validation_samples=self._structure_output_validation_samples,
             additional_instructions=parsing_instructions,
         )
+        restored_names = restore_option_names(
+            [o.option_name for o in predicted_option_list.predicted_options],
+            question.options,
+        )
+        for option, name in zip(
+            predicted_option_list.predicted_options, restored_names
+        ):
+            option.option_name = name
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {predicted_option_list}."
