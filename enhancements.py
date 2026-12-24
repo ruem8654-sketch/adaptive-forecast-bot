@@ -12,6 +12,9 @@ Three ideas live here:
    condition the distribution on the event happening after today.
 3. Local-language research hints: questions centred on one country get an
    instruction to also search sources in that country's language.
+
+It also restores real option names when a multiple-choice forecast comes back
+labelled "Option_A", "Option_B", ... or just "A", "B", ...
 """
 
 from __future__ import annotations
@@ -319,3 +322,41 @@ def local_language_instruction(text: str) -> str:
         f"government statements and official statistics, since English coverage can "
         f"miss local developments. Report what they say in English and name the sources.\n"
     )
+
+
+# --------------------------------------------------------------------------
+# Multiple-choice option labels
+# --------------------------------------------------------------------------
+
+
+def _position_label(index: int) -> str:
+    return chr(ord("A") + index) if index < 26 else str(index + 1)
+
+
+def option_label_key(options: list[str]) -> str:
+    """One line per option, e.g. "Option_A = Google"."""
+    return "\n".join(
+        f"Option_{_position_label(i)} = {name}" for i, name in enumerate(options)
+    )
+
+
+def restore_option_names(names: list[str], options: list[str]) -> list[str]:
+    """
+    Replace position labels ("A", "Option_B", "option c") with option names.
+
+    Only acts when every name is a position label and together they cover each
+    option exactly once. Anything else is returned unchanged, so a real
+    mismatch still fails loudly later instead of being guessed at.
+    """
+    if set(names) == set(options):
+        return names
+    by_label = {
+        _position_label(i).lower(): option for i, option in enumerate(options)
+    }
+    labels = [
+        re.sub(r"^option[\s_\-]*", "", name.strip(), flags=re.IGNORECASE).lower()
+        for name in names
+    ]
+    if len(labels) != len(options) or set(labels) != set(by_label):
+        return names
+    return [by_label[label] for label in labels]
